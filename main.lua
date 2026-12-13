@@ -1,7 +1,13 @@
-
 -- ============================================
 -- BA Pal
 -- ============================================
+local constants = require("constants")
+local helpers = require("helpers")
+
+local VAR = constants.VAR
+local ROLE_NAMES = constants.ROLE_NAMES
+local location = require("ba_location")
+local BA_SOURCE_SQUARES = constants.BA_SOURCE_SQUARES or {}
 
 local parent = ui.Interfaces:GetComponent(
     id.Component.TOPLEVEL_V2__GAME_AREA
@@ -19,58 +25,10 @@ local ba_app = prettyui.Window.new(parent, {
         0x24211EFF,
         0x2E2825FF
     },
-    resizable = true
+    resizable = true,
+    -- categoryID = "auto",
 })
 
--- ============================================
--- Variable access
--- ============================================
-
-local function vp(id)
-    local ok, value = pcall(function()
-        local config = var.VarPlayer.FromID(id)
-        return config and config.value or nil
-    end)
-    return ok and value or nil
-end
-
-local function vc(id)
-    local ok, value = pcall(function()
-        local config = var.VarClient.FromID(id)
-        return config and config.value or nil
-    end)
-    return ok and value or nil
-end
-
-local VAR = {
-    MODE = 4688,
-    WAVE_HINT = -22919, -- ticket/lobby hint only; not wave-completion signal
-    GAMEAREA_MASTER = 1776,
-    ROUND_TIME = 4690,
-    ROLE = 1494,
-    KING_KILL_CURRENCY = -22920,
-    QUEEN_TICKET_BLOCK = 4840, -- change heuristic only
-    QUEEN_KILLED = -4509, -- observe changes for a queen kill
-    REWARD_TYPE = -4537,
-
-    CURRENT_ATTACKER = -4519,
-    CURRENT_DEFENDER = -4527,
-    CURRENT_COLLECTOR = -4525,
-    CURRENT_HEALER = -4526,
-
-    HIGHSCORE_ATTACKER = 1495,
-    HIGHSCORE_DEFENDER = 1496,
-    HIGHSCORE_COLLECTOR = 1497,
-    HIGHSCORE_HEALER = 1498
-}
-
-local ROLE_NAMES = {
-    [0] = "No Role Set",
-    [1] = "Attacker",
-    [2] = "Defender",
-    [3] = "Collector",
-    [4] = "Healer"
-}
 
 -- ============================================
 -- Configuration
@@ -100,18 +58,17 @@ local state = {
     currentMode = nil,
     currentWave = nil,
     previousTimer = nil,
-    lastGamearea = nil,
-    gameareaChanges = 0,
-    waveCounter = 0,
     lastCallValue = nil,
     lastCallTick = nil,
 
-    -- GAMEAREA_MASTER transitions toggle ordinary waves; startup can seed via IsRegion.
+    -- Wave state follows known source map squares.
     inWave = false,
     activeWave = nil,
     activeMode = nil,
+    awaitingArenaExit = false,
+    lastLocationSignature = nil,
 
-    -- Set at wave increment, consumed at the next RegionCreated.
+    -- Set at arena exit, consumed at the next arena entry.
     quickstartStartTick = nil,
     quickstartTargetWave = nil,
     quickstartMode = nil,
@@ -173,8 +130,8 @@ local function splitCell(text, width, colour, first)
 end
 
 splitCell("WAVE", 115, 0xE8BD83FF, true)
-splitCell("TIME", 90, 0xE8BD83FF, false)
-splitCell("QUICKSTART", 140, 0xE8BD83FF, false)
+splitCell("Time (M:SS)", 90, 0xE8BD83FF, false)
+splitCell("QuickStart (ticks)", 140, 0xE8BD83FF, false)
 
 local splitRows = {}
 for wave = 1, 9 do
@@ -190,21 +147,6 @@ local totalLabel = splitPage:AddText({
     marginTop = 10
 })
 
-local function formatTime(raw)
-    if raw == nil then
-        return "--:--"
-    end
-
-    local seconds = math.floor(
-        raw * SECONDS_PER_TIMER_UNIT
-    )
-
-    return string.format(
-        "%02d:%02d",
-        math.floor(seconds / 60),
-        seconds % 60
-    )
-end
 
 local function refreshSplits()
     local mode = state.currentMode
@@ -225,16 +167,16 @@ local function refreshSplits()
         -- Quickstart belongs to the wave being exited, not the next wave.
         local quickstart = (mode and wave < 9)
             and state.quickstarts[mode][wave] or nil
-        splitRows[wave].time.content = formatTime(split)
+        splitRows[wave].time.content = helpers.formatTime(split)
         splitRows[wave].quick.content = wave == 9 and "--"
-            or quickstart ~= nil and (tostring(quickstart) .. " ticks") or "--"
+            or quickstart ~= nil and (tostring(quickstart)) or "--"
         if split == nil or (wave < 9 and quickstart == nil) then
             complete = false
         else
             totalTicks = totalTicks + split + (quickstart or 0)
         end
     end
-    totalLabel.content = "Total (1-9): " .. (complete and formatTime(totalTicks) or "--:--")
+    totalLabel.content = "Total (1-9): " .. (complete and helpers.formatTime(totalTicks) or "--:--")
 end
 
 -- ============================================
@@ -259,42 +201,64 @@ local timerLabel = tickPage:AddText({
     text = "Wave time (ticks): --"
 })
 
-local callChangeLabel = tickPage:AddText({
-    text = "Call change in: --"
-})
+local callChangeLabels = {
+    green = tickPage:AddText({
+        text = "Call change in: --",
+        colour = 0x44DD66FF,
+        width = 155
+    }),
+    yellow = tickPage:AddText({
+        text = "",
+        colour = 0xFFE04AFF,
+        width = 155,
+        -- inline = true
+    }),
+    red = tickPage:AddText({
+        text = "",
+        colour = 0xFF5555FF,
+        width = 155,
+        -- inline = true
+    })
+}
+
+local function showCallTimer(text, colour)
+    for name, label in pairs(callChangeLabels) do
+        label.content = (name == colour) and text or ""
+    end
+end
 
 -- Exactly 50 game ticks = 30 seconds per call cycle.
 local CALL_CHANGE_TICKS = 50
 local SECONDS_PER_GAME_TICK = 0.6
 
--- BARBASSAULT3's numeric ID was not supplied. Prefer the named
--- config when available; set BARBASSAULT3_ID below if needed.
-local BARBASSAULT3_ID = nil
-local function readCallVariable()
-    if BARBASSAULT3_ID then return vp(BARBASSAULT3_ID) end
-    local ok, value = pcall(function()
-        local config = var.Player.BARBASSAULT3
-        return config and config.value or nil
-    end)
-    return ok and value or nil
-end
 
 local function updateWaveTimers()
     if state.inWave and state.waveStartTick ~= nil then
-        local elapsed = math.max(0, state.serverTick - state.waveStartTick)
+        local elapsed = math.max(
+            0, state.serverTick - state.waveStartTick
+        )
+
         state.waveElapsedTicks = elapsed
         timerLabel.content = "Wave time (ticks): " .. tostring(elapsed)
-        if state.lastCallTick ~= nil then
-            local sinceCall = math.max(0, state.serverTick - state.lastCallTick)
-            local remain = math.max(0, CALL_CHANGE_TICKS - sinceCall)
-            callChangeLabel.content = string.format("Call change in: %.1fs", remain * SECONDS_PER_GAME_TICK)
-        else
-            callChangeLabel.content = "Call change in: -- (awaiting BARBASSAULT3)"
-        end
+
+        -- Reset every 50 ticks (30 seconds).
+        local remainingTicks = 50 - (elapsed % 50)
+        local remainingSeconds = remainingTicks * 0.6
+
+        local colour = remainingSeconds <= 6 and "red"
+            or remainingSeconds <= 15 and "yellow"
+            or "green"
+
+        showCallTimer(
+            string.format("Call change in: %.1fs", remainingSeconds),
+            colour
+        )
     else
         timerLabel.content = "Wave time (ticks): " ..
-            tostring(state.waveElapsedTicks ~= nil and state.waveElapsedTicks or "--")
-        callChangeLabel.content = "Call change in: --"
+            tostring(state.waveElapsedTicks ~= nil
+                and state.waveElapsedTicks or "--")
+
+        showCallTimer("Call change in: --", "green")
     end
 end
 
@@ -349,9 +313,9 @@ local kingKillsLabel = kingPage:AddText({ text = "King kills: -- / 50" })
 local queenKillsLabel = kingPage:AddText({ text = "Queen kills: -- / 1" })
 
 local function updateStoredKills()
-    local kingKills = vp(VAR.KING_KILL_CURRENCY)
-    local queenBlock = vp(VAR.QUEEN_TICKET_BLOCK)
-    local queenKilled = vp(VAR.QUEEN_KILLED)
+    local kingKills = helpers.vp(VAR.KING_KILL_CURRENCY)
+    local queenBlock = helpers.vp(VAR.QUEEN_TICKET_BLOCK)
+    local queenKilled = helpers.vp(VAR.QUEEN_KILLED)
 
     -- Heuristic: a change in the queen-killed flag indicates a new kill;
     -- a change in ticket block indicates a possible redemption.
@@ -504,9 +468,9 @@ local function formatPoints(a, d, c, h)
 end
 
 local function updatePlayerInfo()
-    local role = vp(VAR.ROLE)
-    local rewardType = vp(VAR.REWARD_TYPE)
-    
+    local role = helpers.vp(VAR.ROLE)
+    local rewardType = helpers.vp(VAR.REWARD_TYPE)
+
     rewardTypeLabel.content = "Reward Type: " .. (
         rewardType == 0 and "Points"
         or rewardType == 1 and "BXP"
@@ -520,21 +484,21 @@ local function updatePlayerInfo()
         )
 
     currentPointsLabel.content = formatPoints(
-        vp(VAR.CURRENT_ATTACKER),
-        vp(VAR.CURRENT_DEFENDER),
-        vp(VAR.CURRENT_COLLECTOR),
-        vp(VAR.CURRENT_HEALER)
+        helpers.vp(VAR.CURRENT_ATTACKER),
+        helpers.vp(VAR.CURRENT_DEFENDER),
+        helpers.vp(VAR.CURRENT_COLLECTOR),
+        helpers.vp(VAR.CURRENT_HEALER)
     )
 
     highscorePointsLabel.content = formatPoints(
-        vp(VAR.HIGHSCORE_ATTACKER),
-        vp(VAR.HIGHSCORE_DEFENDER),
-        vp(VAR.HIGHSCORE_COLLECTOR),
-        vp(VAR.HIGHSCORE_HEALER)
+        helpers.vp(VAR.HIGHSCORE_ATTACKER),
+        helpers.vp(VAR.HIGHSCORE_DEFENDER),
+        helpers.vp(VAR.HIGHSCORE_COLLECTOR),
+        helpers.vp(VAR.HIGHSCORE_HEALER)
     )
 
     for slot = 1, 5 do
-        local value = vc(2434 + slot)
+        local value = helpers.vc(2434 + slot)
         local name = type(value) == "string" and value:match("^%s*(.-)%s*$") or nil
         teamLabels[slot].content = string.format("%d. %s", slot,
             name and name ~= "" and name or "--")
@@ -551,15 +515,13 @@ local function resetRun()
     resetKing()
     state.splits = { normal = {}, hard = {} }
     state.quickstarts = { normal = {}, hard = {} }
-    state.waveCounter = 0
     state.inWave = false
     state.activeWave = nil
     state.activeMode = nil
+    state.awaitingArenaExit = false
     state.tick = 0
     state.waveStartTick = nil
     state.waveElapsedTicks = nil
-    state.lastCallTick = nil
-    state.lastCallValue = nil
     state.quickstartStartTick = nil
     state.quickstartTargetWave = nil
     state.quickstartMode = nil
@@ -569,124 +531,184 @@ local function resetRun()
 end
 
 local function modeNow()
-    local v = vp(VAR.MODE)
+    local v = helpers.vp(VAR.MODE)
     return v == 1 and "hard" or v == 0 and "normal" or nil
 end
 
 local function startWave()
     if state.inWave then return end
-    local mode = modeNow()
+
+    local mode = helpers.getMode()
+    local wave = helpers.getWave()
+
     if not mode then return end
-    -- Wave numbers 1-9 are inferred from sequential starts; the old
-    -- -22919 variable is not used to decide whether a wave ended.
-    local wave = state.waveCounter + 1
-    if wave > 9 then
-        resetRun()
-        wave = 1
+
+    if type(wave) ~= "number" or wave < 1 or wave > 10 then
+        print("BA: Invalid wave number: " .. tostring(wave))
+        return
     end
-    state.waveCounter = wave
-    state.currentWave = wave
-    state.currentMode = mode
-    if state.quickstartStartTick and wave > 1 then
+
+    -- Record quickstart only for sequential wave progression.
+    if state.quickstartStartTick ~= nil
+        and state.quickstartTargetWave == wave
+        and state.quickstartMode == mode
+        and wave > 1 and wave <= 9 then
+
         state.quickstarts[mode][wave - 1] =
             state.serverTick - state.quickstartStartTick
     end
+
+    -- Clear previous attempt at this wave.
+    state.splits[mode][wave] = nil
+    state.quickstarts[mode][wave] = nil
+
+    -- Clear pending quickstart information.
     state.quickstartStartTick = nil
-    state.inWave = true
+    state.quickstartTargetWave = nil
+    state.quickstartMode = nil
+
+    -- Synchronize directly with the game variable.
+    state.currentWave = wave
+    state.currentMode = mode
     state.activeWave = wave
     state.activeMode = mode
+
+    state.inWave = true
     state.tick = 0
     state.waveStartTick = state.serverTick
     state.waveElapsedTicks = 0
-    state.lastCallValue = readCallVariable()
-    state.lastCallTick = state.lastCallValue ~= nil and state.serverTick or nil
+
     tickLabel.content = "0"
     tickStatusLabel.content = "Status: In wave"
+
     updateWaveTimers()
     refreshSplits()
-    print("BA wave START from GAMEAREA_MASTER: " .. tostring(wave))
+
+    -- print(string.format("BA wave START: %s wave %d", mode, wave))
 end
 
 local function endWave()
     if not state.inWave then return end
-    local elapsed = math.max(0, state.serverTick - state.waveStartTick)
+
+    local elapsed = math.max(
+        0, state.serverTick - state.waveStartTick
+    )
+
+    local wave = state.activeWave
+    local mode = state.activeMode
+
     state.waveElapsedTicks = elapsed
-    if state.activeWave and state.activeWave <= 9 then
-        state.splits[state.activeMode][state.activeWave] = elapsed
+
+    -- Save the split using the wave number captured at entry.
+    if wave and mode and wave <= 9 then
+        state.splits[mode][wave] = elapsed
     end
+
+    -- Prepare a quickstart for the NEXT wave only.
+    if wave and mode and wave < 9 then
+        state.quickstartStartTick = state.serverTick
+        state.quickstartTargetWave = wave + 1
+        state.quickstartMode = mode
+    else
+        state.quickstartStartTick = nil
+        state.quickstartTargetWave = nil
+        state.quickstartMode = nil
+    end
+
     state.inWave = false
     state.waveStartTick = nil
-    state.lastCallTick = nil
-    state.lastCallValue = nil
-    state.quickstartStartTick = state.serverTick
     state.activeWave = nil
     state.activeMode = nil
     state.tick = 0
+
     tickLabel.content = "--"
     tickStatusLabel.content = "Status: Between waves"
+
     updateWaveTimers()
     refreshSplits()
-    print("BA wave END from GAMEAREA_MASTER")
+
+    -- print(string.format(
+    --     "BA wave END: %s wave %s (%d ticks)",
+    --     tostring(mode), tostring(wave), elapsed
+    -- ))
+end
+
+local function initializeWaveState()
+    local wave = nil
+    local mode = helpers.getMode()
+    if mode == "normal" then
+        wave = helpers.vp(VAR.NM_WAVE)
+    elseif mode == "hard" then
+        wave = helpers.vp(VAR.HM_WAVE)
+    end
+
+    state.currentMode = mode
+
+    if type(wave) == "number" and wave >= 1 and wave <= 10 then
+        state.currentWave = wave
+    end
+
+    refreshSplits()
 end
 
 local function updateGameState()
     local mode = modeNow()
-    local gamearea = vp(VAR.GAMEAREA_MASTER)
-    local hint = vp(VAR.WAVE_HINT)
-    tickModeLabel.content = "Mode: " .. (mode == "hard" and "Hard" or mode == "normal" and "Normal" or "--")
-    tickWaveLabel.content = "Wave (inferred): " .. tostring(state.currentWave or "--")
-    if mode then state.currentMode = mode end
-    -- First read establishes the baseline. If loaded mid-instance,
-    -- seed active state so the next 1776 change correctly ends the wave.
-    if state.lastGamearea == nil and gamearea ~= nil then
-        local ok, inRegion = pcall(function() return World.IsRegion() end)
-        if ok and inRegion and mode then
-            if mode == "hard" and hint == 10 then
-                startKing()
-            else
-                startWave()
-                print("BA startup: initialized active wave from World.IsRegion()")
-            end
-        end
+    local wave = helpers.getWave()
+    local pos, locationError = location.read()
+    local area = location.classify(pos, BA_SOURCE_SQUARES)
+    local arena = area == "wave" or area == "queen"
+    local validWave = type(wave) == "number" and wave >= 1 and wave <= 10
+
+    -- Log transitions only, including source lookup failures.
+    local signature = table.concat({tostring(area),
+        tostring(pos and pos.key), tostring(mode), tostring(wave),
+        tostring(locationError)}, " | ")
+    if signature ~= state.lastLocationSignature then
+        -- print("BA location: " .. signature .. " | inWave=" .. tostring(state.inWave))
+        state.lastLocationSignature = signature
     end
-    if gamearea ~= nil then
-        if state.lastGamearea ~= nil and gamearea ~= state.lastGamearea then
-            state.gameareaChanges = state.gameareaChanges + 1
-            print("GAMEAREA_MASTER: " .. tostring(state.lastGamearea) .. " -> " .. tostring(gamearea))
-            -- Until we identify the precise entry/exit values, toggle on
-            -- each transition. See the calibration note in the response.
-            if state.inWave then
-                endWave()
+
+    -- A sequential wave-number advance is a completion fallback even
+    -- if the source coordinate still reports the previous arena.
+    if state.inWave and mode == state.activeMode and validWave
+        and wave == state.activeWave + 1 then
+        -- print("BA completion: wave variable advanced")
+        endWave()
+        state.awaitingArenaExit = true
+    end
+
+    -- Never interpret a failed coordinate read as an arena exit.
+    if area ~= nil then
+        if arena then
+            if state.kingActive then resetKing() end
+            -- Do not start the next wave while still in the old arena.
+            if mode and not state.inWave and not state.awaitingArenaExit then
+                startWave()
+            end
+        else
+            if state.inWave then endWave() end
+            if state.awaitingArenaExit and state.quickstartStartTick ~= nil then
+                state.quickstartStartTick = state.serverTick
+            end
+            state.awaitingArenaExit = false
+            if area == "king" and mode == "hard" then
+                state.currentWave = 10
+                state.currentMode = mode
+                startKing()
             elseif state.kingActive then
                 resetKing()
-            elseif mode and not (mode == "hard" and hint == 10) then
-                startWave()
             end
         end
-        state.lastGamearea = gamearea
     end
-    -- Call changes are observed independently of wave boundaries.
-    if state.inWave then
-        local callValue = readCallVariable()
-        if callValue ~= nil then
-            if state.lastCallValue ~= nil and callValue ~= state.lastCallValue then
-                state.lastCallTick = state.serverTick
-                print("BA call changed: " .. tostring(state.lastCallValue) .. " -> " .. tostring(callValue))
-            elseif state.lastCallValue == nil then
-                state.lastCallTick = state.serverTick
-            end
-            state.lastCallValue = callValue
-        end
-    end
-    refreshSplits()
-end
 
--- RegionCreated remains useful for the confirmed hard-mode King entry.
-local function startWaveFromRegion()
-    if modeNow() == "hard" and vp(VAR.WAVE_HINT) == 10 then
-        if state.inWave then endWave() end
-        startKing()
+    -- Keep lobby labels synchronized without changing the captured split ID.
+    if not state.inWave and not state.kingActive then
+        if mode then state.currentMode = mode end
+        if validWave then state.currentWave = wave end
     end
+    tickModeLabel.content = "Mode: " .. (mode == "hard" and "Hard" or mode == "normal" and "Normal" or "--")
+    tickWaveLabel.content = "Wave: " .. tostring(state.currentWave or "--")
+    refreshSplits()
 end
 
 -- ============================================
@@ -704,21 +726,13 @@ Event.ServerLogic.Subscribe(
         updateStoredKills()
 
         if state.inWave then
+            state.tick = (state.serverTick - state.waveStartTick) % 10
             tickLabel.content = tostring(state.tick)
-            state.tick = (state.tick + 1) % 10
         else
             tickLabel.content = "--"
         end
 
         updatePlayerInfo()
-    end
-)
-
--- A region transition is our authoritative wave-start signal.
-Event.RegionCreated.Subscribe(
-    "baRegionCreated",
-    function(event)
-        startWaveFromRegion()
     end
 )
 
@@ -747,6 +761,7 @@ end)
 
 refreshSplits()
 resetKing()
+initializeWaveState()
 updateGameState()
 updateWaveTimers()
 updateStoredKills()
@@ -759,16 +774,25 @@ ba_app:RefreshRowBackgrounds()
 -- ============================================
 
 function PluginShutdown()
-    Event.ServerLogic.Unsubscribe(
-        "serverLogicEvent"
-    )
-
-    Event.RegionCreated.Unsubscribe(
-        "baRegionCreated"
-    )
+    pcall(function()
+        Event.ServerLogic.Unsubscribe("serverLogicEvent")
+    end)
 
     if chatSubscribed then
-        pcall(function() Event.ChatMessage.Unsubscribe("baKingAnnouncement") end)
+        pcall(function()
+            Event.ChatMessage.Unsubscribe("baKingAnnouncement")
+        end)
     end
-    ba_app:Destroy()
+
+    if ba_app then
+        local ok, err = pcall(function()
+            ba_app:Destroy()
+        end)
+
+        if ok then
+            ba_app = nil
+        else
+            print("BA Pal cleanup failed: " .. tostring(err))
+        end
+    end
 end
